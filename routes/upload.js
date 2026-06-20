@@ -1,65 +1,65 @@
 const express = require('express');
 const router = express.Router();
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
+const { createClient } = require('@supabase/supabase-js');
 
-// Create uploads directory if it doesn't exist
-const uploadDir = path.join(__dirname, '../uploads/products');
-if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-}
+const supabase = createClient(
+    process.env.SUPABASE_URL,
+    process.env.SUPABASE_SERVICE_ROLE_KEY
+);
 
-// Configure multer storage
-const storage = multer.diskStorage({
-    destination: function (req, file, cb) {
-        cb(null, uploadDir);
-    },
-    filename: function (req, file, cb) {
-        // Generate unique filename: timestamp-randomstring-originalname
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        const ext = path.extname(file.originalname);
-        const name = path.basename(file.originalname, ext);
-        cb(null, name + '-' + uniqueSuffix + ext);
-    }
-});
+const BUCKET = 'product-images';
 
-// File filter - only allow images
+// Store file in memory instead of disk
+const storage = multer.memoryStorage();
+
 const fileFilter = (req, file, cb) => {
     const allowedTypes = /jpeg|jpg|png|gif|webp/;
-    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
+    const ext = allowedTypes.test(file.originalname.split('.').pop().toLowerCase());
     const mimetype = allowedTypes.test(file.mimetype);
 
-    if (mimetype && extname) {
+    if (mimetype && ext) {
         return cb(null, true);
-    } else {
-        cb(new Error('Only image files are allowed (jpeg, jpg, png, gif, webp)'));
     }
+    cb(new Error('Only image files are allowed (jpeg, jpg, png, gif, webp)'));
 };
 
-// Configure multer
 const upload = multer({
     storage: storage,
-    limits: {
-        fileSize: 5 * 1024 * 1024 // 5MB max file size
-    },
+    limits: { fileSize: 5 * 1024 * 1024 },
     fileFilter: fileFilter
 });
 
-// Upload single image endpoint
-router.post('/upload', upload.single('image'), (req, res) => {
+router.post('/upload', upload.single('image'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ error: 'No file uploaded' });
         }
 
-        // Return the public URL path
-        const imageUrl = `/uploads/products/${req.file.filename}`;
+        const ext = req.file.originalname.split('.').pop();
+        const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1e9)}.${ext}`;
+        const filePath = `products/${uniqueName}`;
+
+        const { error: uploadError } = await supabase.storage
+            .from(BUCKET)
+            .upload(filePath, req.file.buffer, {
+                contentType: req.file.mimetype,
+                upsert: false
+            });
+
+        if (uploadError) {
+            console.error('Supabase upload error:', uploadError);
+            return res.status(500).json({ error: 'Failed to upload image' });
+        }
+
+        const { data: publicUrlData } = supabase.storage
+            .from(BUCKET)
+            .getPublicUrl(filePath);
 
         res.json({
             message: 'Image uploaded successfully',
-            url: imageUrl,
-            filename: req.file.filename
+            url: publicUrlData.publicUrl,
+            filename: uniqueName
         });
     } catch (err) {
         console.error('Upload error:', err);
@@ -67,24 +67,21 @@ router.post('/upload', upload.single('image'), (req, res) => {
     }
 });
 
-// Delete image endpoint (optional)
-router.delete('/upload/:filename', (req, res) => {
+router.delete('/upload/:filename', async (req, res) => {
     try {
         const filename = req.params.filename;
-        const filePath = path.join(uploadDir, filename);
+        const filePath = `products/${filename}`;
 
-        // Check if file exists
-        if (!fs.existsSync(filePath)) {
-            return res.status(404).json({ error: 'File not found' });
+        const { error } = await supabase.storage
+            .from(BUCKET)
+            .remove([filePath]);
+
+        if (error) {
+            console.error('Supabase delete error:', error);
+            return res.status(500).json({ error: 'Failed to delete image' });
         }
 
-        // Delete the file
-        fs.unlinkSync(filePath);
-
-        res.json({
-            message: 'Image deleted successfully',
-            filename: filename
-        });
+        res.json({ message: 'Image deleted successfully', filename });
     } catch (err) {
         console.error('Delete error:', err);
         res.status(500).json({ error: 'Failed to delete image' });
